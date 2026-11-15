@@ -17,6 +17,7 @@ interface GoogleTokenResponse {
   expires_in?: number;
   refresh_token?: string;
   error?: string;
+  error_description?: string;
 }
 
 function jsonResponse(body: Record<string, unknown>, status = 200): Response {
@@ -105,10 +106,14 @@ Deno.serve(async (request: Request) => {
   const tokenResult = await googleResponse.json().catch(() => null) as GoogleTokenResponse | null;
   if (!googleResponse.ok || !tokenResult?.access_token) {
     const isInvalidGrant = tokenResult?.error === 'invalid_grant';
+    const googleError = tokenResult?.error || `HTTP ${googleResponse.status}`;
+    const googleDescription = tokenResult?.error_description
+      ?.replace(/[\r\n]/g, ' ')
+      .slice(0, 200);
     return jsonResponse({
       error: isInvalidGrant
         ? 'Google no longer accepts this Gmail authorization. Reconnect Google and grant Gmail access.'
-        : 'Google could not refresh the Gmail authorization. Try again shortly.'
+        : `Google token refresh failed (${googleError})${googleDescription ? `: ${googleDescription}` : '.'}`
     }, isInvalidGrant ? 401 : 502);
   }
 
