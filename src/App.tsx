@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Session } from '@supabase/supabase-js';
 import { MobileContainer } from './components/common/MobileContainer';
 import { BottomNav } from './components/common/BottomNav';
@@ -39,6 +39,11 @@ import {
   uploadResume
 } from './services/dataService';
 import { GmailDeliveryUncertainError, googleOAuthScopes, sendGmailMessage } from './services/gmailService';
+import {
+  connectGmailRefreshToken,
+  disconnectGmailRefreshToken,
+  refreshGmailAccessToken
+} from './services/gmailTokenService';
 import { isSupabaseConfigured, supabase } from './services/supabaseClient';
 import { deleteSharedImage, loadSharedImage } from './services/sharedImageService';
 
@@ -74,6 +79,8 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(initialSettings);
   const [applications, setApplications] = useState<ApplicationRecord[]>([]);
   const [session, setSession] = useState<Session | null>(null);
+  const pendingGmailRefreshToken = useRef<string | null>(null);
+  const [gmailAuthorizationRevision, setGmailAuthorizationRevision] = useState(0);
   const [gmailAccessToken, setGmailAccessToken] = useState<string | null>(null);
   const [integrationError, setIntegrationError] = useState<string | null>(null);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
@@ -123,8 +130,11 @@ export const App: React.FC = () => {
       if (!active) return;
       if (event === 'INITIAL_SESSION' && receivedAuthChange) return;
       if (event !== 'INITIAL_SESSION') receivedAuthChange = true;
-      setSession(nextSession);
-      setGmailAccessToken(nextSession?.provider_token || null);
+      pendingGmailRefreshToken.current = nextSession?.provider_refresh_token || null;
+      setSession(nextSession ? { ...nextSession, provider_token: null, provider_refresh_token: null } : null);
+      if (nextSession?.provider_refresh_token) {
+        setGmailAuthorizationRevision((revision) => revision + 1);
+      }
       if (nextSession) setIntegrationError(null);
       if (event === 'INITIAL_SESSION') {
         wasAuthenticated = Boolean(nextSession);
@@ -168,9 +178,12 @@ export const App: React.FC = () => {
         setIsCheckingAuth(false);
         return;
       }
-      setSession(data.session);
+      pendingGmailRefreshToken.current = data.session?.provider_refresh_token || null;
+      setSession(data.session ? { ...data.session, provider_token: null, provider_refresh_token: null } : null);
+      if (data.session?.provider_refresh_token) {
+        setGmailAuthorizationRevision((revision) => revision + 1);
+      }
       wasAuthenticated = Boolean(data.session);
-      setGmailAccessToken(data.session?.provider_token || null);
       if (data.session) setCurrentScreen(requestedScreen);
       setIsCheckingAuth(false);
     }).catch((error: Error) => {
@@ -193,6 +206,33 @@ export const App: React.FC = () => {
       setIntegrationError(`Could not preserve your current screen in this browser session: ${(error as Error).message}`);
     }
   }, [currentScreen, session?.user.id]);
+
+  useEffect(() => {
+    if (!session?.user) {
+      pendingGmailRefreshToken.current = null;
+      setGmailAccessToken(null);
+      return;
+    }
+
+    let active = true;
+    const refreshToken = pendingGmailRefreshToken.current;
+    pendingGmailRefreshToken.current = null;
+    const getToken = refreshToken
+      ? connectGmailRefreshToken(refreshToken)
+      : refreshGmailAccessToken();
+
+    getToken.then((accessToken) => {
+      if (active) setGmailAccessToken(accessToken);
+    }).catch((error: Error) => {
+      if (!active) return;
+      setGmailAccessToken(null);
+      setIntegrationError(`Could not restore Gmail authorization: ${error.message}`);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [session?.user.id, gmailAuthorizationRevision]);
 
   useEffect(() => {
     if (!sharedImageId || !session?.user) return;
@@ -356,7 +396,7 @@ export const App: React.FC = () => {
       provider: 'google',
       options: {
         scopes: googleOAuthScopes,
-        queryParams: { access_type: 'online', prompt: 'consent' },
+        queryParams: { access_type: 'offline', prompt: 'consent' },
         redirectTo: `${window.location.origin}${window.location.pathname}${window.location.search}`
       }
     });
@@ -368,6 +408,12 @@ export const App: React.FC = () => {
 
   const handleSignOut = async () => {
     if (!supabase) return;
+    try {
+      await disconnectGmailRefreshToken();
+    } catch (error) {
+      setIntegrationError(`Could not disconnect Gmail authorization: ${(error as Error).message}`);
+      return;
+    }
     const { error } = await supabase.auth.signOut();
     if (error) {
       setIntegrationError(`Could not disconnect Google: ${error.message}`);
@@ -416,7 +462,7 @@ export const App: React.FC = () => {
 
   const handleConfirmSend = async () => {
     if (isSending) return;
-    if (!session?.user || !gmailAccessToken) {
+    if (!session?.user) {
       setSendError('Connect Google in Settings and grant Gmail send access before sending.');
       return;
     }
@@ -439,6 +485,7 @@ export const App: React.FC = () => {
     let pendingRecord: ApplicationRecord | null = null;
 
     try {
+      const accessToken = await refreshGmailAccessToken();
       const newApp: ApplicationRecord = {
         id: crypto.randomUUID(),
         companyName: extractedJob.company,
@@ -464,7 +511,7 @@ export const App: React.FC = () => {
 
       const resume = await downloadResume(userProfile.resumeStoragePath);
       const gmailMessageId = await sendGmailMessage(
-        gmailAccessToken,
+        accessToken,
         emailRecipient,
         emailSubject,
         emailBody,

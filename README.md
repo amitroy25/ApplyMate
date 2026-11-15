@@ -157,15 +157,18 @@ For production, the owner deploys this app once and adds the hosted app URL to t
 
 1. Create one Supabase project and one Google OAuth web client in Google Cloud. Enable the Gmail API and configure the OAuth consent screen. While the consent screen is in testing mode, add your account and each of your five users once as test users.
 2. In Supabase **Authentication → Providers → Google**, enable Google and enter the OAuth client ID and client secret. In **Authentication → URL Configuration**, set the local site URL to `http://localhost:3000` and allow `http://localhost:3000/**` as a redirect URL. The Google OAuth client's redirect URI must be `https://<your-project-ref>.supabase.co/auth/v1/callback`.
-3. Run the SQL migrations in `supabase/migrations/` in filename order in the Supabase SQL editor. The initial migration creates the tables and per-user row-level security policies; the resume storage migration ensures the private `resumes` bucket and per-user upload policy are installed. Run new migrations in the existing Supabase project when they are added to the app.
+3. Run the SQL migrations in `supabase/migrations/` in filename order in the Supabase SQL editor. The initial migration creates the tables and per-user row-level security policies; the resume storage migration ensures the private `resumes` bucket and per-user upload policy are installed. The Gmail token migration creates a server-only table for Google refresh tokens. Run new migrations in the existing Supabase project when they are added to the app.
 4. Copy `.env.example` to `.env.local` and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` from **Project Settings → API**. These are the project URL and publishable/anon key. **Never put a Supabase service-role key or Google client secret in a `VITE_` variable.**
-5. Restart Vite and open the app. Select **Sign up or sign in with Google** and grant the requested permissions. New Google users get an account on first authorization. Upload your PDF from the Profile screen before sending.
+5. In the Supabase dashboard, add the Edge Function secrets `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` using the same web client credentials configured for the Supabase Google provider. From the linked project directory, deploy the function with `supabase functions deploy gmail-token`. Keep the Google client secret server-side; never add it to `.env.local` or a `VITE_` variable.
+6. Restart Vite and open the app. Select **Sign up or sign in with Google** and grant the requested permissions. New Google users get an account on first authorization. Upload your PDF from the Profile screen before sending.
 
 Google may require OAuth app verification before allowing Gmail scopes for general users. This setup is intended for your own test account; complete Google's verification requirements before opening access to other users and configure production redirect URLs.
 
 ### Sending and token handling
 
-The browser uses a short-lived Google access token from the Supabase OAuth session and calls Gmail only after you confirm the final recipient, subject, body, and resume attachment. ApplyMate does not save Google refresh tokens in its tables. If Gmail authorization expires, reconnect from Settings. The resume remains in private storage and is downloaded only for the current send.
+Google access tokens expire after about an hour and their lifetime cannot be extended to 15 hours. ApplyMate requests offline Google authorization and stores each user's refresh token in a table inaccessible to browser roles. A Supabase Edge Function uses the server-only Google client secret to refresh access tokens when the app opens and before each send, so Gmail can remain connected for more than 15 hours. A user must reconnect from Settings if Google revokes the grant or the refresh token becomes invalid. The resume remains in private storage and is downloaded only for the current send.
+
+After installing this refresh-token update, existing users must sign out and connect Google again once so the app can obtain and store an offline refresh token.
 
 Before calling Gmail, the app saves an application as `Sending`. A successful Gmail response updates it to `Sent` and stores the Gmail message ID; a reported failure updates it to `Failed` and displays the error. If the connection drops while sending or Gmail responds without a message ID, the record is marked `Unknown` and the app tells you to check Gmail Sent before retrying. If Gmail sends but Supabase cannot record the final status, the success screen warns that the history record may need attention.
 
@@ -173,7 +176,7 @@ Before calling Gmail, the app saves an application as `Sending`. A successful Gm
 
 * Local OCR text recognition and parsing, optional Gemini cleanup with OpenAI fallback, and editable generated email drafts.
 * Android PWA screenshot sharing through the installed app, with in-browser crop, zoom, rotation, OCR, and job-detail review.
-* Supabase Google OAuth, per-user Postgres data, and private PDF resume storage (requires setup above).
+* Supabase Google OAuth, server-side Google token refresh, per-user Postgres data, and private PDF resume storage (requires setup above).
 * Confirmed Gmail API sending with a PDF MIME attachment, plain-text and formatted HTML email alternatives, and explicit sending/sent/failed states.
 * Responsive full-height phone layout with dynamic viewport and safe-area support.
 * Daily sent count, with a default target of 20 applications.
@@ -194,5 +197,4 @@ Screenshot text and initial job details are extracted locally with OCR. To clean
 ### Remaining before public launch
 
 * Add integration tests using a Supabase test project and Google OAuth test account.
-* Decide whether public multi-user launch needs a server-side Gmail send/token design for reliable token refresh.
 * Add production URLs, Google's OAuth verification, monitoring, and recovery for uncertain network outcomes.
