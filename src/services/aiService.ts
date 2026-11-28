@@ -24,21 +24,12 @@ interface GeminiModel {
   supportedGenerationMethods?: string[];
 }
 
-// Fallback candidate models in preference order
-const CANDIDATE_MODELS = [
-  'gemini-2.0-flash',
-  'gemini-1.5-flash-latest',
-  'gemini-1.5-flash',
-  'gemini-1.5-flash-002',
-  'gemini-1.5-flash-8b',
-  'gemini-2.0-flash-exp',
-  'gemini-1.5-pro'
-];
+const PREFERRED_MODELS = ['gemini-3.8-flash', 'gemini-2.0-flash'];
 
 /**
- * Dynamically resolves the best available Gemini model for the user's API key
+ * Resolves available Gemini models in preference order, with a fallback if listing fails.
  */
-async function resolveAvailableModel(key: string): Promise<string> {
+async function resolveAvailableModels(key: string): Promise<string[]> {
   try {
     const listRes = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models?key=${key}`
@@ -51,28 +42,22 @@ async function resolveAvailableModel(key: string): Promise<string> {
         .filter((model) => model.supportedGenerationMethods?.includes('generateContent'))
         .map((model) => model.name.replace(/^models\//, ''));
 
-      // Pick the best match from our preferred candidate list
-      for (const candidate of CANDIDATE_MODELS) {
-        if (generateModels.includes(candidate)) {
-          return candidate;
-        }
+      const otherAvailable = generateModels
+        .filter((model) => !PREFERRED_MODELS.includes(model))
+        .sort((left, right) => {
+          const leftFlash = left.includes('flash') ? 0 : 1;
+          const rightFlash = right.includes('flash') ? 0 : 1;
+          return leftFlash - rightFlash || left.localeCompare(right);
+        });
+      if (generateModels.length) {
+        return [...PREFERRED_MODELS, ...otherAvailable];
       }
-
-      // If exact candidate not matched, find any flash or gemini model
-      const flashModel = generateModels.find((name: string) => name.includes('flash'));
-      if (flashModel) return flashModel;
-
-      const anyGemini = generateModels.find((name: string) => name.startsWith('gemini'));
-      if (anyGemini) return anyGemini;
-
-      if (generateModels.length > 0) return generateModels[0];
     }
   } catch (err) {
-    console.warn('Could not list models, using fallback list', err);
+    console.warn('Could not list Gemini models, using fallback list', err);
   }
 
-  // Default fallback
-  return 'gemini-2.0-flash';
+  return PREFERRED_MODELS;
 }
 
 function createPrompt(rawText: string, currentDetails: ExtractedJobDetails): string {
@@ -154,65 +139,52 @@ async function fixWithGemini(
   prompt: string,
   key: string
 ): Promise<Partial<ExtractedJobDetails>> {
-  const modelsToTry = [
-    await resolveAvailableModel(key),
-    'gemini-2.0-flash',
-    'gemini-1.5-flash-latest',
-    'gemini-1.5-flash-8b',
-    'gemini-1.5-pro'
-  ];
+  const modelsToTry = await resolveAvailableModels(key);
   const uniqueModels = Array.from(new Set(modelsToTry));
 
   let lastErrorMsg = '';
 
   for (const model of uniqueModels) {
-    try {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [{ text: prompt }]
-              }
-            ],
-            generationConfig: {
-              responseMimeType: 'application/json',
-              temperature: 0.1
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [{ text: prompt }]
             }
-          })
-        }
-      );
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({})) as { error?: { message?: string } };
-        lastErrorMsg = errorData?.error?.message || `HTTP ${response.status}`;
-        // If it's a model not found error, continue to next candidate model
-        if (lastErrorMsg.includes('not found') || lastErrorMsg.includes('not supported')) {
-          continue;
-        }
-        throw new Error(lastErrorMsg);
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.1
+          }
+        })
       }
+    );
 
-      const data = await response.json() as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-      if (!rawJson) {
-        throw new Error('AI returned an empty response.');
-      }
-
-      return parseResponseJson(rawJson);
-    } catch (error: unknown) {
-      if (error instanceof Error && !error.message.includes('not found')) {
-        throw error;
-      }
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({})) as { error?: { message?: string } };
+      lastErrorMsg = errorData?.error?.message || `HTTP ${response.status}`;
+      const modelUnavailable = response.status === 404
+        || /model.{0,120}(not found|not supported|not available|no longer available|retired|deprecated)|(?:not found|not supported|not available|no longer available|retired|deprecated).{0,120}model/i.test(lastErrorMsg);
+      if (modelUnavailable) continue;
+      throw new Error(lastErrorMsg);
     }
+
+    const data = await response.json() as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text;
+
+    if (!rawJson) {
+      throw new Error('AI returned an empty response.');
+    }
+
+    return parseResponseJson(rawJson);
   }
 
   throw new Error(lastErrorMsg || 'All candidate Gemini models were unavailable.');

@@ -98,3 +98,71 @@ test('fixJobDetailsWithAI does not call OpenAI when Gemini succeeds', async () =
     globalThis.fetch = originalFetch;
   }
 });
+
+test('fixJobDetailsWithAI prefers Gemini 3.8 Flash and skips retired models', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    requests.push(url);
+    if (url.includes('/v1beta/models?')) {
+      return jsonResponse({
+        models: [
+          { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] }
+        ]
+      });
+    }
+    if (url.includes('/models/gemini-3.8-flash:generateContent')) {
+      return jsonResponse({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(fixedDetails) }] } }]
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+
+  try {
+    const result = await fixJobDetailsWithAI('Hiring Backend Engineer', currentDetails, 'gemini-key', '');
+    assert.equal(result.company, 'StartupX');
+    assert.ok(requests[1].includes('/models/gemini-3.8-flash:generateContent'));
+    assert.equal(requests.length, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('fixJobDetailsWithAI retries another model when Google retires the preferred model', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    requests.push(url);
+    if (url.includes('/v1beta/models?')) {
+      return jsonResponse({
+        models: [{ name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] }]
+      });
+    }
+    if (url.includes('/models/gemini-3.8-flash:generateContent')) {
+      return jsonResponse({
+        error: {
+          message: 'This model models/gemini-3.8-flash is no longer available to new users. Please update your code to use models/gemini-2.0-flash.'
+        }
+      }, 404);
+    }
+    if (url.includes('/models/gemini-2.0-flash:generateContent')) {
+      return jsonResponse({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(fixedDetails) }] } }]
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+
+  try {
+    const result = await fixJobDetailsWithAI('Hiring Backend Engineer', currentDetails, 'gemini-key', '');
+    assert.equal(result.company, 'StartupX');
+    assert.ok(requests[1].includes('/models/gemini-3.8-flash:generateContent'));
+    assert.ok(requests[2].includes('/models/gemini-2.0-flash:generateContent'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
